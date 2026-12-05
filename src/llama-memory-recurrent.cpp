@@ -243,15 +243,18 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     return true;
                 }
                 const llama_pos rollback = cell.pos - (p0 - 1);
-                // pending rollback is single-use
-                const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
+                if (rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
                     if (rs_replay) {
-                        // the next ubatch replays only the kept pending tokens
-                        cell.rs_pend -= rollback;
-                        cell.rs_max = 0;
+                        GGML_ASSERT(rollback <= (llama_pos) cell.rs_pend);
+                        // the next ubatch replays only the kept pending tokens;
+                        // preserve remaining rollback budget for multi-step prefix/tree trims
+                        cell.rs_pend -= (uint32_t) rollback;
+                        cell.rs_max  -= (uint32_t) rollback;
                     } else {
-                        set_rs_idx(seq_id, (uint32_t) rollback);
+                        const uint32_t next_rs_idx = rs_idx[seq_id] + (uint32_t) rollback;
+                        GGML_ASSERT(next_rs_idx <= n_rs_seq);
+                        set_rs_idx(seq_id, next_rs_idx);
+                        cell.rs_max -= (uint32_t) rollback;
                     }
                     cell.pos = p0 - 1;
                     return true;
@@ -721,12 +724,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
+        const bool can_rollback = n_seq_tokens >= 2 && n_seq_tokens <= n_rs_seq + 1;
         cell.pos = last_pos;
-        cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
         if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
-            cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            cell.rs_pend = can_rollback ? n_seq_tokens : 0;
+            // when a prior committed state exists (cell.src >= 0), all pending tokens may be rolled back (rs_pend -> 0)
+            cell.rs_max  = can_rollback ? (cell.src >= 0 ? n_seq_tokens : n_seq_tokens - 1) : 0;
+        } else {
+            cell.rs_max = can_rollback ? n_seq_tokens - 1 : 0;
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
