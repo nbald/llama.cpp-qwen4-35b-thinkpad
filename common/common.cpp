@@ -183,6 +183,66 @@ static bool is_running_on_efficiency_core(void) {
     return core_type == intel_atom;
 }
 
+static bool cpu_is_primary_thread_sibling(int cpu) {
+    std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+    int first_cpu = -1;
+    if (f && (f >> first_cpu)) {
+        return first_cpu == cpu;
+    }
+    return true;
+}
+
+static bool cpu_has_l3_cache(int cpu) {
+    for (int idx = 0; idx < 10; ++idx) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index" + std::to_string(idx) + "/level");
+        int level = 0;
+        if (!f) {
+            break;
+        }
+        if ((f >> level) && level >= 3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int cpu_detect_hybrid_l3_phys(int n_cpu, bool (&boolmask)[GGML_MAX_N_THREADS]) {
+    const int limit = std::min(n_cpu, (int) GGML_MAX_N_THREADS);
+    bool l3_mask[GGML_MAX_N_THREADS] = { false };
+    int n_p = 0;
+    int n_l3_e = 0;
+    int n_lpe = 0;
+
+    for (int cpu = 0; cpu < limit; ++cpu) {
+        if (!cpu_is_primary_thread_sibling(cpu)) {
+            continue; // skip SMT sibling to avoid AVX2/L1 contention
+        }
+        if (pin_cpu(cpu)) {
+            return 0;
+        }
+        const bool is_e = is_running_on_efficiency_core();
+        const bool has_l3 = cpu_has_l3_cache(cpu);
+        if (has_l3) {
+            l3_mask[cpu] = true;
+            if (is_e) {
+                ++n_l3_e;
+            } else {
+                ++n_p;
+            }
+        } else if (is_e) {
+            ++n_lpe;
+        }
+    }
+
+    // Activate on hybrid laptops with L3-less LP-E islands (Meteor Lake / Arrow Lake / Lunar Lake)
+    // or low-P-core U-series hybrid CPUs (e.g. 2P+8E) where atomic work-stealing needs L3 E-cores.
+    if ((n_p + n_l3_e) > 0 && (n_lpe > 0 || (n_p > 0 && n_p <= 4 && n_l3_e > 0))) {
+        std::memcpy(boolmask, l3_mask, sizeof(l3_mask));
+        return n_p + n_l3_e;
+    }
+    return 0;
+}
+
 static int cpu_count_math_cpus(int n_cpu) {
     int result = 0;
     for (int cpu = 0; cpu < n_cpu; ++cpu) {
@@ -200,6 +260,57 @@ static int cpu_count_math_cpus(int n_cpu) {
 
 #endif // __x86_64__ && __linux__
 
+int32_t common_cpu_get_hybrid_l3_mask(bool (&boolmask)[GGML_MAX_N_THREADS]) {
+#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
+    if (getenv("LLAMA_NO_HYBRID_AFFINITY") != nullptr) {
+        return 0;
+    }
+    int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_cpu < 1 || !is_hybrid_cpu()) {
+        return 0;
+    }
+    cpu_set_t affinity;
+    if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
+        int n_l3 = cpu_detect_hybrid_l3_phys(n_cpu, boolmask);
+        pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
+        return n_l3;
+    }
+#else
+    GGML_UNUSED(boolmask);
+#endif
+    return 0;
+}
+
+std::string common_cpu_get_default_mask_hex() {
+    bool mask[GGML_MAX_N_THREADS] = { false };
+    if (common_cpu_get_hybrid_l3_mask(mask) <= 0) {
+        return "0x0";
+    }
+    int highest = -1;
+    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+        if (mask[i]) {
+            highest = i;
+        }
+    }
+    if (highest < 0) {
+        return "0x0";
+    }
+    const char * hex_digits = "0123456789abcdef";
+    std::string out = "0x";
+    int n_nibbles = (highest / 4) + 1;
+    for (int nib = n_nibbles - 1; nib >= 0; --nib) {
+        int val = 0;
+        for (int b = 0; b < 4; ++b) {
+            int idx = nib * 4 + b;
+            if (idx < GGML_MAX_N_THREADS && mask[idx]) {
+                val |= (1 << b);
+            }
+        }
+        out.push_back(hex_digits[val]);
+    }
+    return out;
+}
+
 /**
  * Returns number of CPUs on system that are useful for math.
  */
@@ -210,6 +321,11 @@ int32_t common_cpu_get_num_math() {
         return common_cpu_get_num_physical_cores();
     }
     if (is_hybrid_cpu()) {
+        bool l3_mask[GGML_MAX_N_THREADS] = { false };
+        int n_l3 = common_cpu_get_hybrid_l3_mask(l3_mask);
+        if (n_l3 > 0) {
+            return n_l3;
+        }
         cpu_set_t affinity;
         if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
             int result = cpu_count_math_cpus(n_cpu);
@@ -321,6 +437,16 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
         if (cpuparams.cpumask[i]) {
             n_set++;
+        }
+    }
+
+    if (!cpuparams.mask_valid && n_set == 0) {
+        bool hybrid_mask[GGML_MAX_N_THREADS] = { false };
+        int32_t n_l3 = common_cpu_get_hybrid_l3_mask(hybrid_mask);
+        if (n_l3 > 0 && cpuparams.n_threads <= n_l3) {
+            std::memcpy(cpuparams.cpumask, hybrid_mask, sizeof(hybrid_mask));
+            cpuparams.mask_valid = true;
+            n_set = n_l3;
         }
     }
 

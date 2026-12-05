@@ -393,7 +393,7 @@ static const cmd_params cmd_params_defaults = {
     /* type_k               */ { GGML_TYPE_F16 },
     /* type_v               */ { GGML_TYPE_F16 },
     /* n_threads            */ { common_cpu_get_num_math() },
-    /* cpu_mask             */ { "0x0" },
+    /* cpu_mask             */ { common_cpu_get_default_mask_hex() },
     /* cpu_strict           */ { false },
     /* poll                 */ { 50 },
     /* n_gpu_layers         */ { -1 },

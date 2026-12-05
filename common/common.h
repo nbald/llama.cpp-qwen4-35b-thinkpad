@@ -81,6 +81,8 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+int32_t common_cpu_get_hybrid_l3_mask(bool (&boolmask)[GGML_MAX_N_THREADS]);
+std::string common_cpu_get_default_mask_hex();
 
 //
 // Common params
