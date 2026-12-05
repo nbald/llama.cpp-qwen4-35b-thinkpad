@@ -126,14 +126,56 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const vec2 dma, const vec2 dsb, const i
 #endif
 
 #if defined(DATA_A_Q8_0)
-// 2-byte loads for Q8_0 blocks (34 bytes)
-int32_t repack(uint ib, uint iqs) {
-    return pack32(i16vec2(data_a_packed16[ib].qs[iqs * 2    ],
-                          data_a_packed16[ib].qs[iqs * 2 + 1]));
+// 4-byte aligned loads for Q8_0 blocks (34 bytes = 17 uint16_t words)
+struct a_tile {
+    i32vec4 qs0;
+    i32vec4 qs1;
+    float d;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint w_base = (ib_a >> 1) * 17u;
+    a_tile t;
+    if ((ib_a & 1u) != 0u) {
+        t.d = unpackHalf2x16(data_a_u32[w_base + 8u]).y;
+        t.qs0 = i32vec4(
+            int32_t(data_a_u32[w_base +  9u]), int32_t(data_a_u32[w_base + 10u]),
+            int32_t(data_a_u32[w_base + 11u]), int32_t(data_a_u32[w_base + 12u]));
+        t.qs1 = i32vec4(
+            int32_t(data_a_u32[w_base + 13u]), int32_t(data_a_u32[w_base + 14u]),
+            int32_t(data_a_u32[w_base + 15u]), int32_t(data_a_u32[w_base + 16u]));
+    } else {
+        const uint u0 = data_a_u32[w_base + 0u];
+        const uint u1 = data_a_u32[w_base + 1u];
+        const uint u2 = data_a_u32[w_base + 2u];
+        const uint u3 = data_a_u32[w_base + 3u];
+        const uint u4 = data_a_u32[w_base + 4u];
+        const uint u5 = data_a_u32[w_base + 5u];
+        const uint u6 = data_a_u32[w_base + 6u];
+        const uint u7 = data_a_u32[w_base + 7u];
+        const uint tail = uint(uint16_t(data_a_packed16[ib_a].qs[15]));
+        t.d = unpackHalf2x16(u0).x;
+        t.qs0 = i32vec4(
+            int32_t((u0 >> 16) | (u1 << 16)), int32_t((u1 >> 16) | (u2 << 16)),
+            int32_t((u2 >> 16) | (u3 << 16)), int32_t((u3 >> 16) | (u4 << 16)));
+        t.qs1 = i32vec4(
+            int32_t((u4 >> 16) | (u5 << 16)), int32_t((u5 >> 16) | (u6 << 16)),
+            int32_t((u6 >> 16) | (u7 << 16)), int32_t((u7 >> 16) | (tail << 16)));
+    }
+    return t;
 }
 
-FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
-    return FLOAT_TYPE(float(q_sum) * da * dsb.x);
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(t.qs0.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(t.qs0.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(t.qs0.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(t.qs0.w, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(t.qs1.x, cache_b_qs[4]);
+    q_sum += dotPacked4x8EXT(t.qs1.y, cache_b_qs[5]);
+    q_sum += dotPacked4x8EXT(t.qs1.z, cache_b_qs[6]);
+    q_sum += dotPacked4x8EXT(t.qs1.w, cache_b_qs[7]);
+    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
 }
 #endif
 
@@ -177,7 +219,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     // 16 quants per call => divide sums by 32/16 = 2
     return mul_q8_1(q_sum, t.dm, cache_b_ds, 2);
 }
-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
+#elif (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0)) || defined(DATA_A_MXFP4)
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1)
 #define A_TILE_DM_TYPE FLOAT_TYPEV2
 #else
@@ -425,10 +467,17 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 #if defined(DATA_A_Q6_K)
-// 2-byte loads for Q6_K blocks (210 bytes)
-i32vec4 repack4(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
+// 4-byte aligned loads for Q6_K blocks (210 bytes = 105 uint16_t words)
+// Avoids 16 separate uncoalesced 16-bit LSC loads per tile on Intel Xe-LPG/ANV.
+struct a_tile {
+    i32vec4 qs;
+    float d_scale;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs_in) {
+    const uint ib_k = ib_a / 8;
+    const uint iqs = iqs_in * 4;
+    const uint iqs_k = (ib_a % 8) * 8 + iqs;
 
     const uint ql_idx = (iqs_k / 32) * 16 + iqs_k % 16;
     const uint ql_shift = ((iqs_k % 32) / 16) * 4;
@@ -436,54 +485,50 @@ i32vec4 repack4(uint ib, uint iqs) {
     const uint qh_idx = (iqs_k / 32) * 8 + iqs;
     const uint qh_shift = ((iqs_k % 32) / 8) * 2;
 
-    const uvec4 ql = uvec4( uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2    ]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 1]) << 16),
-                            uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 2]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 3]) << 16),
-                            uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 4]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 5]) << 16),
-                            uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 6]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 7]) << 16));
+    const uint odd = ib_k & 1u;
+    const uint w_base = (ib_k >> 1) * 105u + odd * 52u;
+    const uint w_ql = w_base + ql_idx;
+    const uint w_qh = w_base + 32u + qh_idx;
 
-    const uvec4 qh = uvec4( uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2    ]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 1]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 2]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 3]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 4]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 5]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 6]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 7]) << 16));
+    uvec4 ql;
+    uvec4 qh;
+    float d_val;
+    if (odd == 0u) {
+        ql = uvec4(data_a_u32[w_ql + 0u], data_a_u32[w_ql + 1u], data_a_u32[w_ql + 2u], data_a_u32[w_ql + 3u]);
+        qh = uvec4(data_a_u32[w_qh + 0u], data_a_u32[w_qh + 1u], data_a_u32[w_qh + 2u], data_a_u32[w_qh + 3u]);
+        d_val = float(data_a_packed16[ib_k].d);
+    } else {
+        const uint l0 = data_a_u32[w_ql + 0u];
+        const uint l1 = data_a_u32[w_ql + 1u];
+        const uint l2 = data_a_u32[w_ql + 2u];
+        const uint l3 = data_a_u32[w_ql + 3u];
+        const uint l4 = data_a_u32[w_ql + 4u];
+        ql = uvec4((l0 >> 16) | (l1 << 16), (l1 >> 16) | (l2 << 16), (l2 >> 16) | (l3 << 16), (l3 >> 16) | (l4 << 16));
+        const uint h0 = data_a_u32[w_qh + 0u];
+        const uint h1 = data_a_u32[w_qh + 1u];
+        const uint h2 = data_a_u32[w_qh + 2u];
+        const uint h3 = data_a_u32[w_qh + 3u];
+        const uint h4 = data_a_u32[w_qh + 4u];
+        qh = uvec4((h0 >> 16) | (h1 << 16), (h1 >> 16) | (h2 << 16), (h2 >> 16) | (h3 << 16), (h3 >> 16) | (h4 << 16));
+        d_val = unpackHalf2x16(data_a_u32[w_base + 52u]).y;
+    }
 
-    const uint vals0 = (( ql.x >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.x >> qh_shift) & 0x03030303) << 4);
-    const uint vals1 = (( ql.y >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.y >> qh_shift) & 0x03030303) << 4);
-    const uint vals2 = (( ql.z >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.z >> qh_shift) & 0x03030303) << 4);
-    const uint vals3 = (( ql.w >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.w >> qh_shift) & 0x03030303) << 4);
+    const uint vals0 = (( ql.x >> ql_shift) & 0x0F0F0F0F) | (((qh.x >> qh_shift) & 0x03030303) << 4);
+    const uint vals1 = (( ql.y >> ql_shift) & 0x0F0F0F0F) | (((qh.y >> qh_shift) & 0x03030303) << 4);
+    const uint vals2 = (( ql.z >> ql_shift) & 0x0F0F0F0F) | (((qh.z >> qh_shift) & 0x03030303) << 4);
+    const uint vals3 = (( ql.w >> ql_shift) & 0x0F0F0F0F) | (((qh.w >> qh_shift) & 0x03030303) << 4);
+
+    const uint sc_byte = odd * 2u + (iqs_k >> 2);
+    const int sc = bitfieldExtract(int(data_a_u32[w_base + 48u + (sc_byte >> 2)]), int((sc_byte & 3u) * 8u), 8);
 
     // Subtract 32 by twiddling bits rather than using re-packing as mesa
     // compiles repacking poorly.
-    return i32vec4(int32_t(((vals0 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
-                   int32_t(((vals1 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
-                   int32_t(((vals2 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
-                   int32_t(((vals3 ^ 0x80808080) - 0x20202020) ^ 0x80808080));
-}
-
-float get_d_scale(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
-    return float(data_a[ib_k].d) * float(data_a[ib_k].scales[iqs_k / 4]);
-}
-
-struct a_tile {
-    i32vec4 qs;
-    float d_scale;
-};
-
-a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    return a_tile(repack4(ib_a, iqs * 4), get_d_scale(ib_a, iqs * 4));
+    return a_tile(
+        i32vec4(int32_t(((vals0 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
+                int32_t(((vals1 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
+                int32_t(((vals2 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
+                int32_t(((vals3 ^ 0x80808080) - 0x20202020) ^ 0x80808080)),
+        d_val * float(sc));
 }
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {
@@ -700,12 +745,22 @@ struct a_tile {
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 8;
     const uint ib32 = ib_a % 8;
-    const uint qs4 = pack32(u16vec2(
-        data_a_packed16[ib].qs[4 * ib32 + 0],
-        data_a_packed16[ib].qs[4 * ib32 + 1]));
-    const uint signscale = pack32(u16vec2(
-        data_a_packed16[ib].qs[4 * ib32 + 2],
-        data_a_packed16[ib].qs[4 * ib32 + 3]));
+    const uint odd = ib & 1u;
+    const uint w_base = (ib >> 1) * 33u + odd * 16u;
+    uint qs4, signscale;
+    float d_val;
+    if (odd != 0u) {
+        d_val = unpackHalf2x16(data_a_u32[w_base]).y;
+        qs4 = data_a_u32[w_base + 1u + 2u * ib32];
+        signscale = data_a_u32[w_base + 2u + 2u * ib32];
+    } else {
+        const uint u0 = data_a_u32[w_base + 2u * ib32];
+        const uint u1 = data_a_u32[w_base + 2u * ib32 + 1u];
+        const uint u2 = (ib32 < 7u) ? data_a_u32[w_base + 2u * ib32 + 2u] : uint(data_a_packed16[ib].qs[31]);
+        d_val = unpackHalf2x16(data_a_u32[w_base]).x;
+        qs4 = (u0 >> 16) | (u1 << 16);
+        signscale = (u1 >> 16) | (u2 << 16);
+    }
 
     const uint s7_0 = bitfieldExtract(signscale,  0, 7);
     const uint s7_1 = bitfieldExtract(signscale,  7, 7);
@@ -728,7 +783,7 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     t.qs1 = i32vec4(
         iq_apply_sign4(g2.x, s8_2 & 0xFu), iq_apply_sign4(g2.y, s8_2 >> 4),
         iq_apply_sign4(g3.x, s8_3 & 0xFu), iq_apply_sign4(g3.y, s8_3 >> 4));
-    t.d = float(data_a[ib].d) * 0.25f * (0.5f + float(signscale >> 28));
+    t.d = d_val * 0.25f * (0.5f + float(signscale >> 28));
     return t;
 }
 
@@ -757,13 +812,31 @@ struct a_tile {
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 8;
     const uint ib32 = ib_a % 8;
-    const float d = float(data_a[ib].d);
-    const uint sr = data_a[ib].scales[ib32];
+    const uint odd = ib & 1u;
+    const uint w_base = (ib >> 1) * 37u + odd * 18u;
+    uint q01, q23, sr;
+    float d;
+    if (odd != 0u) {
+        d = unpackHalf2x16(data_a_u32[w_base]).y;
+        q01 = data_a_u32[w_base + 1u + 2u * ib32];
+        q23 = data_a_u32[w_base + 2u + 2u * ib32];
+        sr = (data_a_u32[w_base + 17u + (ib32 >> 2)] >> ((ib32 & 3u) * 8u)) & 0xFFu;
+    } else {
+        const uint u0 = data_a_u32[w_base + 2u * ib32];
+        const uint u1 = data_a_u32[w_base + 2u * ib32 + 1u];
+        const uint u2 = data_a_u32[w_base + 2u * ib32 + 2u];
+        d = unpackHalf2x16(data_a_u32[w_base]).x;
+        q01 = (u0 >> 16) | (u1 << 16);
+        q23 = (u1 >> 16) | (u2 << 16);
+        sr = (ib32 < 6u)
+            ? ((data_a_u32[w_base + 16u + ((2u + ib32) >> 2)] >> (((2u + ib32) & 3u) * 8u)) & 0xFFu)
+            : uint(data_a[ib].scales[ib32]);
+    }
 
-    const uint q0 = data_a[ib].qs[4 * ib32 + 0];
-    const uint q1 = data_a[ib].qs[4 * ib32 + 1];
-    const uint q2 = data_a[ib].qs[4 * ib32 + 2];
-    const uint q3 = data_a[ib].qs[4 * ib32 + 3];
+    const uint q0 = q01 & 0xFFFFu;
+    const uint q1 = q01 >> 16;
+    const uint q2 = q23 & 0xFFFFu;
+    const uint q3 = q23 >> 16;
 
     const uint s7_0 = q0 >> 9;
     const uint s7_1 = q1 >> 9;
@@ -819,16 +892,29 @@ struct a_tile {
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 8;
     const uint ib32 = ib_a % 8;
-    const float d = float(data_a[ib].d);
-    const uint sr = data_a[ib].scales[ib32];
-    const uint qh = data_a[ib].qh[ib32];
-
-    const uint qs4 = pack32(u16vec2(
-        data_a_packed16[ib].qs[2 * ib32 + 0],
-        data_a_packed16[ib].qs[2 * ib32 + 1]));
-    const uint sg4 = pack32(u16vec2(
-        data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 0],
-        data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 1]));
+    const uint odd = ib & 1u;
+    const uint w_base = (ib >> 1) * 41u + odd * 20u;
+    uint qs4, sg4, qh, sr;
+    float d;
+    if (odd != 0u) {
+        d = unpackHalf2x16(data_a_u32[w_base]).y;
+        qs4 = data_a_u32[w_base + 1u + ib32];
+        sg4 = data_a_u32[w_base + 9u + ib32];
+        qh = (data_a_u32[w_base + 17u + (ib32 >> 2)] >> ((ib32 & 3u) * 8u)) & 0xFFu;
+        sr = (data_a_u32[w_base + 19u + (ib32 >> 2)] >> ((ib32 & 3u) * 8u)) & 0xFFu;
+    } else {
+        const uint q0 = data_a_u32[w_base + ib32];
+        const uint q1 = data_a_u32[w_base + ib32 + 1u];
+        const uint s0 = data_a_u32[w_base + 8u + ib32];
+        const uint s1 = data_a_u32[w_base + 9u + ib32];
+        d = unpackHalf2x16(data_a_u32[w_base]).x;
+        qs4 = (q0 >> 16) | (q1 << 16);
+        sg4 = (s0 >> 16) | (s1 << 16);
+        qh = (data_a_u32[w_base + 16u + ((2u + ib32) >> 2)] >> (((2u + ib32) & 3u) * 8u)) & 0xFFu;
+        sr = (ib32 < 6u)
+            ? ((data_a_u32[w_base + 18u + ((2u + ib32) >> 2)] >> (((2u + ib32) & 3u) * 8u)) & 0xFFu)
+            : uint(data_a[ib].scales[ib32]);
+    }
 
     const uint i0 = ((qs4 >>  0) & 0xFFu) | (((qh >> 0) & 3u) << 8);
     const uint i1 = ((qs4 >>  8) & 0xFFu) | (((qh >> 2) & 3u) << 8);
@@ -879,15 +965,26 @@ struct a_tile {
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 8;
     const uint ib32 = ib_a % 8;
-    const uint signscale = pack32(u16vec2(
-        data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 0],
-        data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 1]));
-    const uint qs_lo = pack32(u16vec2(
-        data_a_packed16[ib].qs[4 * ib32 + 0],
-        data_a_packed16[ib].qs[4 * ib32 + 1]));
-    const uint qs_hi = pack32(u16vec2(
-        data_a_packed16[ib].qs[4 * ib32 + 2],
-        data_a_packed16[ib].qs[4 * ib32 + 3]));
+    const uint odd = ib & 1u;
+    const uint w_base = (ib >> 1) * 49u + odd * 24u;
+    uint qs_lo, qs_hi, signscale;
+    float d_val;
+    if (odd != 0u) {
+        d_val = unpackHalf2x16(data_a_u32[w_base]).y;
+        qs_lo = data_a_u32[w_base + 1u + 2u * ib32];
+        qs_hi = data_a_u32[w_base + 2u + 2u * ib32];
+        signscale = data_a_u32[w_base + 17u + ib32];
+    } else {
+        const uint u0 = data_a_u32[w_base + 2u * ib32];
+        const uint u1 = data_a_u32[w_base + 2u * ib32 + 1u];
+        const uint u2 = data_a_u32[w_base + 2u * ib32 + 2u];
+        const uint s0 = data_a_u32[w_base + 16u + ib32];
+        const uint s1 = (ib32 < 7u) ? data_a_u32[w_base + 17u + ib32] : uint(data_a_packed16[ib].qs[47]);
+        d_val = unpackHalf2x16(data_a_u32[w_base]).x;
+        qs_lo = (u0 >> 16) | (u1 << 16);
+        qs_hi = (u1 >> 16) | (u2 << 16);
+        signscale = (s0 >> 16) | (s1 << 16);
+    }
 
     const uint s7_0 = bitfieldExtract(signscale,  0, 7);
     const uint s7_1 = bitfieldExtract(signscale,  7, 7);
@@ -914,7 +1011,7 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     t.qs1 = i32vec4(
         iq_apply_sign4(g4, s8_2 & 0xFu), iq_apply_sign4(g5, s8_2 >> 4),
         iq_apply_sign4(g6, s8_3 & 0xFu), iq_apply_sign4(g7, s8_3 >> 4));
-    t.d = float(data_a[ib].d) * 0.5f * (0.5f + float(signscale >> 28));
+    t.d = d_val * 0.5f * (0.5f + float(signscale >> 28));
     return t;
 }
 
