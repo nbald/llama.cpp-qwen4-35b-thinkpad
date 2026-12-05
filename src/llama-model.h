@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
+#include "llama-ple-cache.h"
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
@@ -913,6 +914,7 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+    std::unique_ptr<llama_ple_row_cache> ple_row_cache;  // bounded userspace PLE cache (--ple-cache-mib)
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;

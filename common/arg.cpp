@@ -3059,6 +3059,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_ARG_SHARD"));
     add_opt(common_arg(
+        {"--ple-cache-mib"}, "N",
+        "bounded userspace 8-way LRU PLE row cache size in MiB via pread() (default: 0 = disabled / stock mmap; 256-512 recommended on laptops)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ple-cache-mib must be >= 0");
+            }
+            params.ple_cache_mib = (uint32_t) value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_ARG_PLE_CACHE_MIB"));
+    add_opt(common_arg(
         {"-mu", "--model-url"}, "MODEL_URL",
         "model download url (default: unused)",
         [](common_params & params, const std::string & value) {

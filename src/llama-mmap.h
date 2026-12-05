@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 #include <cstdio>
+#include <string>
 
 // staging buffer size for direct I/O reads, 64MB works well for NVMe drives
 #define LLAMA_DIRECT_IO_BUFFER_SIZE (64 * 1024 * 1024)
@@ -39,6 +40,7 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+    const std::string & path() const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

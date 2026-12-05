@@ -1871,6 +1871,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    uint32_t effective_ple_cache_mib = params.ple_cache_mib;
+    if (effective_ple_cache_mib == 0) {
+        if (const char * env_ple = getenv("LLAMA_PLE_CACHE_MIB")) {
+            const long val = std::strtol(env_ple, nullptr, 10);
+            if (val > 0) {
+                effective_ple_cache_mib = (uint32_t) val;
+            }
+        }
+    }
+    if (effective_ple_cache_mib > 0 && arch == LLM_ARCH_QWEN4EXP) {
+        // Isolate per_layer_token_embd into its own lazy context so PleRowCache avoids mapping/loading it
+        ml.lazy.mode = LLAMA_LAZY_MODE_ON;
+    }
+
     const char * load_mode_name = params.load_mode == LLAMA_LOAD_MODE_AUTO
         ? llama_load_mode_name(ml.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE)
         : llama_load_mode_name(params.load_mode);
@@ -1988,7 +2002,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+    const llama_model_loader::llama_tensor_weight * ple_cache_weight = nullptr;
+    if (effective_ple_cache_mib > 0 && per_layer_tok_embd && arch == LLM_ARCH_QWEN4EXP && !ml.no_alloc && !ml.files.empty()) {
+        const auto * w = ml.get_weight(ggml_get_name(per_layer_tok_embd));
+        if (w != nullptr && w->idx < ml.files.size()) {
+            const std::string & fpath = ml.files[w->idx]->path();
+            if (!fpath.empty() && fpath != "(file*)") {
+                ple_row_cache = std::make_unique<llama_ple_row_cache>(
+                        fpath,
+                        w->offs,
+                        per_layer_tok_embd->type,
+                        per_layer_tok_embd->ne[0],
+                        per_layer_tok_embd->ne[1],
+                        (size_t) effective_ple_cache_mib * 1024ULL * 1024ULL);
+                ple_cache_weight = w;
+            }
+        }
+    }
+
+    if (!ple_row_cache && per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
         can_prefetch.insert(per_layer_tok_embd);
@@ -2004,6 +2036,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_prec_policy(ml);
 
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    if (ple_row_cache && ple_cache_weight && ple_cache_weight->idx < ml.mappings.size()) {
+        ml.mappings.at(ple_cache_weight->idx)->unmap_fragment(
+                ple_cache_weight->offs,
+                ple_cache_weight->offs + ggml_nbytes(per_layer_tok_embd));
+    }
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2022,6 +2059,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // skip contexts without tensors
         if (ggml_get_first_tensor(ctx) == nullptr) {
             continue;
+        }
+
+        // When PleRowCache serves per_layer_tok_embd via pread(), avoid allocating or mmap-wrapping its table
+        if (ple_row_cache && per_layer_tok_embd) {
+            ggml_tensor * first = ggml_get_first_tensor(ctx);
+            if (first == per_layer_tok_embd && ggml_get_next_tensor(ctx, first) == nullptr) {
+                ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0);
+                if (dummy == nullptr) {
+                    throw std::runtime_error(format("unable to allocate dummy %s buffer for PleRowCache", ggml_backend_buft_name(buft)));
+                }
+                per_layer_tok_embd->buffer = dummy;
+                std::vector<ggml_backend_buffer_ptr> bufs;
+                bufs.emplace_back(dummy);
+                pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+                LLAMA_LOG_INFO("%s: '%s' served by userspace PleRowCache (%u MiB budget, 0 MiB mmap/RAM table)\n",
+                        __func__, per_layer_tok_embd->name, effective_ple_cache_mib);
+                continue;
+            }
         }
 
         // check if it is possible to use buffer_from_host_ptr with this buffer type
@@ -3673,6 +3728,7 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.ple_cache_mib               =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
